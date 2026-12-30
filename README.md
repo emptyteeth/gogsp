@@ -2,13 +2,13 @@
 
 A standalone Global Shortcuts provider for [niri](https://github.com/YaLTeR/niri), written in Go with [MyGo](https://github.com/egoist/mygo) native UI.
 
-niri implements the Global Shortcuts portal through `xdg-desktop-portal-gnome`, but the portal still needs a provider that shows the confirmation dialog, stores the shortcuts, and lets the user configure them. Upstream, that provider is `gnome-control-center` or Dux Modular Shell (DMS). `gogsp` implements the same D-Bus service as a small independent app, so neither needs to be installed.
+niri implements the Global Shortcuts portal through `xdg-desktop-portal-gnome`, but the portal still needs a provider that stores the shortcuts, resolves conflicts, and lets the user configure them. Upstream, that provider is `gnome-control-center` or Dux Modular Shell (DMS). `gogsp` implements the same D-Bus service as a small independent app, so neither needs to be installed.
 
 ## How it works
 
 `gogsp` owns the D-Bus name `org.gnome.Settings.GlobalShortcutsProvider` and implements `org.gnome.Settings.GlobalShortcutsProvider` at `/org/gnome/Settings/GlobalShortcutsProvider`:
 
-- `BindShortcuts(app_id, parent_window, shortcuts)` — when an app registers shortcuts through the portal, `gogsp` keeps previously configured keys for known shortcut IDs and opens a confirmation window for new ones. Clicking **Add** stores the shortcuts and returns them to the portal; cancelling denies the request.
+- `BindShortcuts(app_id, parent_window, shortcuts)` — when an app registers shortcuts through the portal, `gogsp` keeps previously configured keys for known shortcut IDs and accepts new ones silently using the app's preferred trigger. If a new accelerator is already used by another shortcut in the saved settings, `gogsp` opens a conflict window where the user can either **Replace** the existing binding with the new one or **Cancel** the request. Replacing clears the conflicting accelerator from the old shortcut and notifies its app through the portal's rebind service.
 - `ConfigureShortcuts(app_id, parent_window)` — opens an editor for the app's saved shortcuts and returns the updated list.
 
 When shortcuts are changed from `gogsp`'s own configuration window, it calls `org.gnome.GlobalShortcutsRebind.RebindShortcuts` on `org.freedesktop.impl.portal.desktop.gnome` at `/org/gnome/globalshortcuts`, which makes the portal re-bind the shortcuts of any running session. Deleting an app sends an empty shortcut list, unbinding them.
@@ -72,7 +72,7 @@ gogsp --background   # start the service without opening a window
 gogsp --quit         # quit a running instance
 ```
 
-The configuration window lists every app that has registered shortcuts. Record a new key by clicking a shortcut field, clear it with Backspace/Delete or the clear button, or remove an app entirely with **Remove**. Changes are saved and pushed to running apps immediately.
+The configuration window lists every app that has registered shortcuts. Record a new key by clicking a shortcut field, clear it with Backspace/Delete or the clear button, or remove an app entirely with **Remove**. A shortcut already used by another app or shortcut is refused while recording. Changes are saved and pushed to running apps immediately.
 
 Closing the configuration window keeps the service running in the background; run `gogsp` again to reopen it. `gogsp --quit` stops the service.
 
