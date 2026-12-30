@@ -1,0 +1,4 @@
+/build/
+/.mygo/
+gogsp
+mygo_windows_*.syso
