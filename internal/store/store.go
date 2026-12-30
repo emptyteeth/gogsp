@@ -42,6 +42,11 @@ type Store struct {
 	apps []App
 }
 
+// New returns an empty store that writes to path.
+func New(path string) *Store {
+	return &Store{path: path}
+}
+
 // Open loads the store at path. A missing file is an empty store.
 func Open(path string) (*Store, error) {
 	data, err := os.ReadFile(path)
