@@ -82,6 +82,18 @@ The portal and niri exchange GTK-style accelerators such as `<Control><Alt>m`. `
 
 The UI edits one accelerator per shortcut. If an existing shortcut contains an accelerator the UI cannot represent (for example a media key), it is shown as **Current: …** and left untouched unless you record a new one or clear it.
 
+## Conflicts and niri key bindings
+
+`gogsp` detects conflicts only among the shortcuts it stores: a new binding whose accelerator is already used by another app's shortcut or by another shortcut of the same app triggers the conflict window, and the configuration window refuses such a key while recording. Replacing clears the conflicting accelerator from the old shortcut and notifies its app.
+
+Conflicts with niri's own key bindings are not detected, because `gogsp` does not parse niri's configuration. niri does not reject a portal shortcut that duplicates a static bind either: `GrabAccelerators` still returns a valid action ID, so registration succeeds and the shortcut appears in `gogsp`. At key press time, however, niri gives precedence to its own bindings:
+
+```text
+hardcoded binds > screenshot UI > niri config binds > GlobalShortcuts portal binds > xx-hotkey
+```
+
+`find_bind` uses the first matching bind, so if an app registers a key that niri's config already binds, pressing it runs the niri bind and the app never receives `Activated`. Avoid reusing keys from niri's `binds` section when apps suggest shortcuts. If two portal shortcuts use the same key, niri keeps both and the first registered one wins; `gogsp`'s conflict detection prevents that among the shortcuts it manages.
+
 ## Layout
 
 ```
