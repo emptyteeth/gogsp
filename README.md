@@ -1,6 +1,6 @@
 # gogsp
 
-A standalone Global Shortcuts provider for [niri](https://github.com/YaLTeR/niri), written in Go with [MyGo](https://github.com/egoist/mygo) native UI.
+A standalone Global Shortcuts provider for [niri](https://github.com/niri-wm/niri), written in Go with [MyGo](https://github.com/egoist/mygo) native UI.
 
 niri implements the Global Shortcuts portal through `xdg-desktop-portal-gnome`, but the portal still needs a provider that stores the shortcuts, resolves conflicts, and lets the user configure them. Upstream, that provider is `gnome-control-center` or Dux Modular Shell (DMS). `gogsp` implements the same D-Bus service as a small independent app, so neither needs to be installed.
 
