@@ -13,14 +13,7 @@ import (
 	"gogsp/internal/store"
 )
 
-type promptKind int
-
-const (
-	promptBind promptKind = iota
-	promptConfigure
-)
-
-type promptRow struct {
+type configureRow struct {
 	id          string
 	description string
 	raw         string
@@ -29,26 +22,25 @@ type promptRow struct {
 	changed     *ui.Signal[bool]
 }
 
-type promptResult struct {
+type configureResult struct {
 	shortcuts []store.Shortcut
 	err       error
 }
 
-// prompt is a confirmation or configuration window waiting for the user.
-type prompt struct {
-	kind   promptKind
+// configurePrompt is a configuration window waiting for the user. It is shown
+// for ConfigureShortcuts requests from the portal.
+type configurePrompt struct {
 	appID  string
-	rows   []*promptRow
-	result chan promptResult
+	rows   []*configureRow
+	result chan configureResult
 	once   sync.Once
 	win    *mygo.Window
 }
 
-func newPrompt(kind promptKind, appID string, list []store.Shortcut) *prompt {
-	p := &prompt{
-		kind:   kind,
+func newConfigurePrompt(appID string, list []store.Shortcut) *configurePrompt {
+	p := &configurePrompt{
 		appID:  appID,
-		result: make(chan promptResult, 1),
+		result: make(chan configureResult, 1),
 	}
 	for _, sc := range list {
 		raw := ""
@@ -56,7 +48,7 @@ func newPrompt(kind promptKind, appID string, list []store.Shortcut) *prompt {
 			raw = sc.Shortcuts[0]
 		}
 		initial := parseAccelerator(raw)
-		row := &promptRow{
+		row := &configureRow{
 			id:          sc.ID,
 			description: sc.Description,
 			raw:         raw,
@@ -69,35 +61,57 @@ func newPrompt(kind promptKind, appID string, list []store.Shortcut) *prompt {
 	return p
 }
 
-// Bind implements shortcuts.Prompter.
-func (a *App) Bind(appID string, offered []store.Shortcut) ([]store.Shortcut, error) {
-	return a.showPrompt(promptBind, appID, offered)
-}
-
 // Configure implements shortcuts.Prompter.
 func (a *App) Configure(appID string, saved []store.Shortcut) ([]store.Shortcut, error) {
-	return a.showPrompt(promptConfigure, appID, saved)
-}
-
-func (a *App) showPrompt(kind promptKind, appID string, list []store.Shortcut) ([]store.Shortcut, error) {
-	p := newPrompt(kind, appID, list)
-	title := "Confirm Shortcuts"
-	if kind == promptConfigure {
-		title = "Configure Shortcuts"
-	}
+	p := newConfigurePrompt(appID, saved)
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:     title,
+		Title:     "Configure Shortcuts",
 		Width:     560,
-		Height:    promptHeight(len(list)),
+		Height:    promptHeight(len(saved)),
 		MinWidth:  420,
 		MinHeight: 220,
 		Content:   ui.View(p.view),
 	})
 	p.win = win
-	win.OnClosed(func() { p.finish(promptResult{err: shortcuts.ErrDenied}) })
+	win.OnClosed(func() { p.finish(configureResult{err: shortcuts.ErrDenied}) })
 	win.Focus()
 	res := <-p.result
 	return res.shortcuts, res.err
+}
+
+// conflictPrompt asks the user whether to replace existing shortcuts that
+// conflict with shortcuts an app requested.
+type conflictPrompt struct {
+	appID     string
+	conflicts []shortcuts.Conflict
+	result    chan error
+	once      sync.Once
+	win       *mygo.Window
+}
+
+func newConflictPrompt(appID string, conflicts []shortcuts.Conflict) *conflictPrompt {
+	return &conflictPrompt{
+		appID:     appID,
+		conflicts: conflicts,
+		result:    make(chan error, 1),
+	}
+}
+
+// ConfirmReplace implements shortcuts.Prompter.
+func (a *App) ConfirmReplace(appID string, conflicts []shortcuts.Conflict) error {
+	p := newConflictPrompt(appID, conflicts)
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title:     "Shortcut Conflict",
+		Width:     560,
+		Height:    promptHeight(len(conflicts)),
+		MinWidth:  420,
+		MinHeight: 220,
+		Content:   ui.View(p.view),
+	})
+	p.win = win
+	win.OnClosed(func() { p.finish(shortcuts.ErrDenied) })
+	win.Focus()
+	return <-p.result
 }
 
 func promptHeight(rows int) int {
@@ -111,21 +125,13 @@ func promptHeight(rows int) int {
 	return h
 }
 
-func (p *prompt) view() {
+func (p *configurePrompt) view() {
 	ui.Shortcut(0, ui.KeyEscape, p.cancel)
 	name := displayName(p.appID)
-	subtitle := "wants to use these global shortcuts."
-	if p.kind == promptConfigure {
-		subtitle = "uses these global shortcuts. Record new keys or clear them."
-	}
-	action := "Add"
-	if p.kind == promptConfigure {
-		action = "Save"
-	}
 	ui.Column().Style(promptPage).Children(func() {
 		ui.Column().Style(s.Gap(2)).Children(func() {
 			ui.Text(name).Style(titleStyle)
-			ui.Text(subtitle + " (" + p.appID + ")").Style(muted)
+			ui.Text("uses these global shortcuts. Record new keys or clear them. (" + p.appID + ")").Style(muted)
 		})
 		ui.ScrollView().Style(s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Gap(12)).Children(func() {
@@ -136,12 +142,12 @@ func (p *prompt) view() {
 		})
 		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
 			ui.Button("Cancel").OnClick(p.cancel)
-			ui.PrimaryButton(action).OnClick(p.accept)
+			ui.PrimaryButton("Save").OnClick(p.accept)
 		})
 	})
 }
 
-func (p *prompt) rowView(row *promptRow) {
+func (p *configurePrompt) rowView(row *configureRow) {
 	label := row.description
 	if label == "" {
 		label = row.id
@@ -170,15 +176,15 @@ func (p *prompt) rowView(row *promptRow) {
 	})
 }
 
-func (p *prompt) accept() {
-	p.finish(promptResult{shortcuts: p.chosen()})
+func (p *configurePrompt) accept() {
+	p.finish(configureResult{shortcuts: p.chosen()})
 }
 
-func (p *prompt) cancel() {
-	p.finish(promptResult{err: shortcuts.ErrDenied})
+func (p *configurePrompt) cancel() {
+	p.finish(configureResult{err: shortcuts.ErrDenied})
 }
 
-func (p *prompt) finish(res promptResult) {
+func (p *configurePrompt) finish(res configureResult) {
 	p.once.Do(func() {
 		p.result <- res
 		if p.win != nil {
@@ -187,7 +193,7 @@ func (p *prompt) finish(res promptResult) {
 	})
 }
 
-func (p *prompt) chosen() []store.Shortcut {
+func (p *configurePrompt) chosen() []store.Shortcut {
 	out := make([]store.Shortcut, 0, len(p.rows))
 	for _, row := range p.rows {
 		var accelerators []string
@@ -208,6 +214,61 @@ func (p *prompt) chosen() []store.Shortcut {
 		})
 	}
 	return out
+}
+
+func (p *conflictPrompt) view() {
+	ui.Shortcut(0, ui.KeyEscape, p.cancel)
+	name := displayName(p.appID)
+	ui.Column().Style(promptPage).Children(func() {
+		ui.Column().Style(s.Gap(2)).Children(func() {
+			ui.Text(name).Style(titleStyle)
+			ui.Text("wants shortcuts that are already in use. Replace the existing shortcuts with the new ones, or cancel. (" + p.appID + ")").Style(muted)
+		})
+		ui.ScrollView().Style(s.Grow(1)).Children(func() {
+			ui.Column().Style(s.Gap(10)).Children(func() {
+				for _, c := range p.conflicts {
+					p.conflictView(c)
+				}
+			})
+		})
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("Cancel").OnClick(p.cancel)
+			ui.PrimaryButton("Replace").OnClick(p.accept)
+		})
+	})
+}
+
+func (p *conflictPrompt) conflictView(c shortcuts.Conflict) {
+	newLabel := c.Description
+	if newLabel == "" {
+		newLabel = c.ShortcutID
+	}
+	ownerLabel := c.OwnerDescription
+	if ownerLabel == "" {
+		ownerLabel = c.OwnerShortcutID
+	}
+	ui.Column().Style(s.Of(card, s.Gap(4))).Children(func() {
+		ui.Text(displayShortcut(c.Accelerator)).Style(s.FontWeight(s.Semibold))
+		ui.Text("Requested by " + displayName(c.AppID) + " — " + newLabel).Style(muted)
+		ui.Text("Currently used by " + displayName(c.OwnerAppID) + " — " + ownerLabel).Style(mutedSmall)
+	})
+}
+
+func (p *conflictPrompt) accept() {
+	p.finish(nil)
+}
+
+func (p *conflictPrompt) cancel() {
+	p.finish(shortcuts.ErrDenied)
+}
+
+func (p *conflictPrompt) finish(err error) {
+	p.once.Do(func() {
+		p.result <- err
+		if p.win != nil {
+			p.win.Destroy()
+		}
+	})
 }
 
 // parseAccelerator converts a GNOME accelerator to a UI shortcut. It returns
@@ -234,4 +295,11 @@ func formatAccelerator(ks ui.KeyShortcut) (string, bool) {
 		return "", true
 	}
 	return accel.FromCanonical(ks.Accelerator())
+}
+
+func displayShortcut(gnome string) string {
+	if ks := parseAccelerator(gnome); !ks.IsZero() {
+		return ks.String()
+	}
+	return gnome
 }

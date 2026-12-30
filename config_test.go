@@ -117,3 +117,27 @@ func TestConfigViewUnparseablePreservedUntilEdited(t *testing.T) {
 		t.Fatalf("after record: %v, want [<Control><Alt>k]", got)
 	}
 }
+
+func TestConfigViewRefusesConflictingShortcut(t *testing.T) {
+	a, st := newTestApp(t, []store.App{
+		{
+			ID:        "com.example.App",
+			Shortcuts: []store.Shortcut{{ID: "talk", Description: "Push to talk", Shortcuts: []string{"<Control><Alt>m"}}},
+		},
+		{
+			ID:        "com.example.Other",
+			Shortcuts: []store.Shortcut{{ID: "old", Description: "Old action", Shortcuts: []string{"<Control>k"}}},
+		},
+	})
+	tt := ui.NewTester(a.configView, 640, 560)
+	if err := tt.Click("Push to talk"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Ctrl, ui.KeyK)
+	if saved, _ := st.App("com.example.App"); len(saved.Shortcuts[0].Shortcuts) != 1 || saved.Shortcuts[0].Shortcuts[0] != "<Control><Alt>m" {
+		t.Fatalf("conflicting shortcut was saved: %+v", saved.Shortcuts[0])
+	}
+	if !tt.HasText("Used by com.example.Other — Old action") {
+		t.Errorf("refusal not shown; texts = %q", tt.Texts())
+	}
+}

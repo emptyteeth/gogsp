@@ -60,27 +60,23 @@ func connect(t *testing.T, addr string) *dbus.Conn {
 }
 
 type testPrompter struct {
-	offered  []store.Shortcut
-	saved    []store.Shortcut
-	bindErr  error
-	editFunc func([]store.Shortcut) []store.Shortcut
+	confirmCalls int
+	confirmErr   error
+	conflicts    []shortcuts.Conflict
+	saved        []store.Shortcut
+	editFunc     func([]store.Shortcut) []store.Shortcut
 }
 
-func (p *testPrompter) Bind(appID string, offered []store.Shortcut) ([]store.Shortcut, error) {
-	p.offered = offered
-	if p.bindErr != nil {
-		return nil, p.bindErr
-	}
-	if p.editFunc != nil {
-		return p.editFunc(offered), nil
-	}
-	return offered, nil
+func (p *testPrompter) ConfirmReplace(appID string, conflicts []shortcuts.Conflict) error {
+	p.confirmCalls++
+	p.conflicts = conflicts
+	return p.confirmErr
 }
 
 func (p *testPrompter) Configure(appID string, saved []store.Shortcut) ([]store.Shortcut, error) {
 	p.saved = saved
-	if p.bindErr != nil {
-		return nil, p.bindErr
+	if p.confirmErr != nil {
+		return nil, p.confirmErr
 	}
 	if p.editFunc != nil {
 		return p.editFunc(saved), nil
@@ -141,8 +137,8 @@ func TestBindShortcutsAndPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(env.prompter.offered) != 2 {
-		t.Fatalf("prompter got %+v", env.prompter.offered)
+	if env.prompter.confirmCalls != 0 {
+		t.Fatalf("prompter called %d times for conflict-free bind, want 0", env.prompter.confirmCalls)
 	}
 	if len(results) != 2 {
 		t.Fatalf("results = %+v", results)
@@ -162,18 +158,29 @@ func TestBindShortcutsAndPersist(t *testing.T) {
 	}
 }
 
-func TestBindShortcutsDenied(t *testing.T) {
+func TestBindShortcutsConflictDenied(t *testing.T) {
 	env := newTestProvider(t)
-	env.prompter.bindErr = shortcuts.ErrDenied
+	if err := env.store.SetShortcuts("com.example.Other", []store.Shortcut{
+		{ID: "old", Description: "Old", Shortcuts: []string{"<Control><Alt>m"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.prompter.confirmErr = shortcuts.ErrDenied
 	caller := connect(t, env.addr)
 	call := caller.Object(BusName, ObjectPath).Call(Interface+".BindShortcuts", 0, "com.example.App", "",
-		[]Shortcut{{ID: "talk", Options: map[string]dbus.Variant{"description": dbus.MakeVariant("Talk")}}})
+		[]Shortcut{{ID: "talk", Options: map[string]dbus.Variant{
+			"description":       dbus.MakeVariant("Talk"),
+			"preferred_trigger": dbus.MakeVariant("CTRL+ALT+m"),
+		}}})
 	if call.Err == nil {
 		t.Fatal("BindShortcuts succeeded after denial")
 	}
 	var dbusErr dbus.Error
 	if !errors.As(call.Err, &dbusErr) || dbusErr.Name != "org.freedesktop.DBus.Error.AccessDenied" {
 		t.Errorf("error = %v, want AccessDenied", call.Err)
+	}
+	if env.prompter.confirmCalls != 1 || len(env.prompter.conflicts) != 1 {
+		t.Errorf("confirm calls = %d, conflicts = %+v", env.prompter.confirmCalls, env.prompter.conflicts)
 	}
 	if _, ok := env.store.App("com.example.App"); ok {
 		t.Error("denied shortcuts were stored")

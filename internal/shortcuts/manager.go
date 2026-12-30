@@ -1,6 +1,6 @@
 // Package shortcuts holds the logic behind the Global Shortcuts provider:
-// merging app requests with saved shortcuts, asking the user to confirm or
-// configure them, persisting the result, and telling the portal about changes.
+// merging app requests with saved shortcuts, resolving conflicts with existing
+// bindings, persisting the result, and telling the portal about changes.
 package shortcuts
 
 import (
@@ -13,7 +13,7 @@ import (
 	"gogsp/internal/store"
 )
 
-// ErrDenied is returned when the user declined a confirmation or configuration
+// ErrDenied is returned when the user declined a conflict or configuration
 // dialog.
 var ErrDenied = errors.New("shortcuts: denied by user")
 
@@ -25,13 +25,26 @@ type Request struct {
 	Preferred []string
 }
 
-// Prompter shows the user a confirmation or configuration dialog.
+// Conflict describes a requested accelerator that is already assigned to
+// another saved shortcut.
+type Conflict struct {
+	AppID            string // app requesting the shortcut
+	ShortcutID       string // requesting shortcut ID
+	Description      string // requesting shortcut description
+	Accelerator      string // normalized GNOME accelerator
+	OwnerAppID       string
+	OwnerShortcutID  string
+	OwnerDescription string
+}
+
+// Prompter shows the user configuration and conflict dialogs.
 type Prompter interface {
-	// Bind asks the user to confirm shortcuts an app requested. It returns
-	// the shortcuts to store, or ErrDenied when the user cancels.
-	Bind(appID string, offered []store.Shortcut) ([]store.Shortcut, error)
 	// Configure lets the user edit shortcuts saved for an app.
 	Configure(appID string, saved []store.Shortcut) ([]store.Shortcut, error)
+	// ConfirmReplace asks the user whether to replace existing shortcuts that
+	// conflict with requested ones. It returns nil to replace, or ErrDenied
+	// when the user cancels.
+	ConfirmReplace(appID string, conflicts []Conflict) error
 }
 
 // Manager coordinates the store, the user prompts and the portal.
@@ -48,7 +61,7 @@ func New(st *store.Store) *Manager {
 	return &Manager{store: st}
 }
 
-// SetPrompter sets the Prompter used for confirmation and configuration.
+// SetPrompter sets the Prompter used for conflict and configuration dialogs.
 func (m *Manager) SetPrompter(p Prompter) {
 	m.mu.Lock()
 	m.prompter = p
@@ -76,14 +89,16 @@ func (m *Manager) Apps() []store.App {
 	return m.store.Apps()
 }
 
-// Bind handles a BindShortcuts request. Known shortcuts keep their saved keys;
-// new ones use the app's preferred trigger until the user confirms them.
+// Bind handles a BindShortcuts request. Known shortcuts keep their saved keys,
+// and new ones are accepted silently using the app's preferred trigger. When a
+// new accelerator conflicts with an existing saved shortcut, the user is asked
+// whether to replace the existing binding or cancel the request.
 func (m *Manager) Bind(appID string, requests []Request) ([]store.Shortcut, error) {
 	saved, _ := m.store.App(appID)
 
 	offer := make([]store.Shortcut, 0, len(requests))
+	var newIndices []int
 	seen := make(map[string]bool, len(requests))
-	hasNew := false
 	for _, req := range requests {
 		if req.ID == "" || seen[req.ID] {
 			continue
@@ -99,41 +114,92 @@ func (m *Manager) Bind(appID string, requests []Request) ([]store.Shortcut, erro
 			continue
 		}
 
-		hasNew = true
 		sc := store.Shortcut{ID: req.ID, Description: req.Description}
 		if trigger, ok := firstPreferred(req.Preferred); ok {
 			sc.Shortcuts = []string{trigger}
 		}
+		newIndices = append(newIndices, len(offer))
 		offer = append(offer, sc)
 	}
 
 	if len(offer) == 0 {
 		return []store.Shortcut{}, nil
 	}
-	if !hasNew {
+	if len(newIndices) == 0 {
 		if err := m.saveIfChanged(appID, saved.Shortcuts, offer); err != nil {
 			return nil, err
 		}
 		return cloneShortcuts(offer), nil
 	}
 
-	m.mu.Lock()
-	prompter := m.prompter
-	m.mu.Unlock()
-	if prompter == nil {
-		return nil, errors.New("shortcuts: no user interface available to confirm shortcuts")
+	conflicts := m.bindConflicts(appID, offer, newIndices)
+	cleared := make(map[string][]store.Shortcut) // other apps with conflicting keys cleared
+	if len(conflicts) > 0 {
+		m.mu.Lock()
+		prompter := m.prompter
+		m.mu.Unlock()
+		if prompter == nil {
+			return nil, errors.New("shortcuts: no user interface available to resolve shortcut conflicts")
+		}
+		if err := prompter.ConfirmReplace(appID, conflicts); err != nil {
+			return nil, err
+		}
+
+		// Clear conflicting accelerators of other apps and of the same app's
+		// kept shortcuts.
+		otherClears := map[string]map[string]map[string]bool{} // appID -> shortcutID -> accel
+		for _, c := range conflicts {
+			if c.OwnerAppID == appID {
+				clearAccel(&offer, c.OwnerShortcutID, c.Accelerator)
+				continue
+			}
+			if otherClears[c.OwnerAppID] == nil {
+				otherClears[c.OwnerAppID] = map[string]map[string]bool{}
+			}
+			if otherClears[c.OwnerAppID][c.OwnerShortcutID] == nil {
+				otherClears[c.OwnerAppID][c.OwnerShortcutID] = map[string]bool{}
+			}
+			otherClears[c.OwnerAppID][c.OwnerShortcutID][c.Accelerator] = true
+		}
+		for ownerAppID, byShortcut := range otherClears {
+			app, ok := m.store.App(ownerAppID)
+			if !ok {
+				continue
+			}
+			changed := false
+			for i := range app.Shortcuts {
+				clear := byShortcut[app.Shortcuts[i].ID]
+				if len(clear) == 0 {
+					continue
+				}
+				kept := app.Shortcuts[i].Shortcuts[:0]
+				for _, a := range app.Shortcuts[i].Shortcuts {
+					if clear[normalizeAccel(a)] {
+						changed = true
+						continue
+					}
+					kept = append(kept, a)
+				}
+				app.Shortcuts[i].Shortcuts = slices.Clone(kept)
+			}
+			if !changed {
+				continue
+			}
+			if err := m.store.SetShortcuts(ownerAppID, app.Shortcuts); err != nil {
+				return nil, err
+			}
+			cleared[ownerAppID] = app.Shortcuts
+		}
 	}
 
-	result, err := prompter.Bind(appID, cloneShortcuts(offer))
-	if err != nil {
+	if err := m.store.SetShortcuts(appID, offer); err != nil {
 		return nil, err
 	}
-	result = cloneShortcuts(result)
-	if err := m.store.SetShortcuts(appID, result); err != nil {
-		return nil, err
+	for ownerAppID, shortcuts := range cleared {
+		m.notifyRebind(ownerAppID, shortcuts)
 	}
 	m.notifyChange()
-	return cloneShortcuts(result), nil
+	return cloneShortcuts(offer), nil
 }
 
 // Configure handles a ConfigureShortcuts request for appID.
@@ -182,6 +248,35 @@ func (m *Manager) SetShortcut(appID, shortcutID, accelerator string) error {
 	return nil
 }
 
+// ConflictFor reports the saved shortcut that already uses accelerator,
+// ignoring shortcutID of appID itself. It returns nil when there is none.
+func (m *Manager) ConflictFor(appID, shortcutID, accelerator string) *Conflict {
+	norm, ok := accel.Normalize(accelerator)
+	if !ok {
+		return nil
+	}
+	for _, app := range m.store.Apps() {
+		for _, sc := range app.Shortcuts {
+			if app.ID == appID && sc.ID == shortcutID {
+				continue
+			}
+			for _, a := range sc.Shortcuts {
+				if normalizeAccel(a) == norm {
+					return &Conflict{
+						AppID:            appID,
+						ShortcutID:       shortcutID,
+						Accelerator:      norm,
+						OwnerAppID:       app.ID,
+						OwnerShortcutID:  sc.ID,
+						OwnerDescription: sc.Description,
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // DeleteApp forgets an app and asks the portal to unbind its shortcuts.
 func (m *Manager) DeleteApp(appID string) error {
 	if err := m.store.DeleteApp(appID); err != nil {
@@ -190,6 +285,86 @@ func (m *Manager) DeleteApp(appID string) error {
 	m.notifyRebind(appID, nil)
 	m.notifyChange()
 	return nil
+}
+
+// bindConflicts finds accelerators of new offer entries that are already used
+// by saved shortcuts: other apps' shortcuts, and this app's kept shortcuts.
+// New entries do not conflict with each other.
+func (m *Manager) bindConflicts(appID string, offer []store.Shortcut, newIndices []int) []Conflict {
+	isNew := make(map[int]bool, len(newIndices))
+	for _, i := range newIndices {
+		isNew[i] = true
+	}
+
+	type owner struct {
+		appID string
+		sc    store.Shortcut
+	}
+	var owners []owner
+	for _, app := range m.store.Apps() {
+		if app.ID == appID {
+			for i, sc := range offer {
+				if !isNew[i] {
+					owners = append(owners, owner{appID: appID, sc: sc})
+				}
+			}
+			continue
+		}
+		for _, sc := range app.Shortcuts {
+			owners = append(owners, owner{appID: app.ID, sc: sc})
+		}
+	}
+
+	var conflicts []Conflict
+	for _, i := range newIndices {
+		sc := offer[i]
+		for _, a := range sc.Shortcuts {
+			norm := normalizeAccel(a)
+			for _, o := range owners {
+				if o.appID == appID && o.sc.ID == sc.ID {
+					continue
+				}
+				if slices.ContainsFunc(o.sc.Shortcuts, func(existing string) bool {
+					return normalizeAccel(existing) == norm
+				}) {
+					conflicts = append(conflicts, Conflict{
+						AppID:            appID,
+						ShortcutID:       sc.ID,
+						Description:      sc.Description,
+						Accelerator:      norm,
+						OwnerAppID:       o.appID,
+						OwnerShortcutID:  o.sc.ID,
+						OwnerDescription: o.sc.Description,
+					})
+				}
+			}
+		}
+	}
+	return conflicts
+}
+
+func clearAccel(offer *[]store.Shortcut, shortcutID, accelerator string) {
+	for i := range *offer {
+		if (*offer)[i].ID != shortcutID {
+			continue
+		}
+		var kept []string
+		for _, a := range (*offer)[i].Shortcuts {
+			if normalizeAccel(a) == accelerator {
+				continue
+			}
+			kept = append(kept, a)
+		}
+		(*offer)[i].Shortcuts = kept
+		return
+	}
+}
+
+func normalizeAccel(s string) string {
+	if normalized, ok := accel.Normalize(s); ok {
+		return normalized
+	}
+	return s
 }
 
 func (m *Manager) saveIfChanged(appID string, old, next []store.Shortcut) error {

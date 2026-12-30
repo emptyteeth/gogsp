@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"log"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"gogsp/internal/shortcuts"
 	"gogsp/internal/store"
 )
 
@@ -86,6 +89,16 @@ func (a *App) shortcutRow(appID string, sc store.Shortcut) {
 		rec := ui.ShortcutRecorder(value)
 		rec.Style(s.Width(190))
 		rec.Label(label)
+		rec.Validate(func(k ui.KeyShortcut) error {
+			acc, ok := formatAccelerator(k)
+			if !ok {
+				return errors.New("This shortcut cannot be used")
+			}
+			if c := a.manager.ConflictFor(appID, sc.ID, acc); c != nil {
+				return fmt.Errorf("Used by %s", ownerLabel(c))
+			}
+			return nil
+		})
 		if unparseable {
 			rec.Placeholder(raw)
 		}
@@ -103,4 +116,12 @@ func (a *App) shortcutRow(appID string, sc store.Shortcut) {
 			logError("update shortcut", a.manager.SetShortcut(appID, sc.ID, acc))
 		})
 	})
+}
+
+func ownerLabel(c *shortcuts.Conflict) string {
+	desc := c.OwnerDescription
+	if desc == "" {
+		desc = c.OwnerShortcutID
+	}
+	return displayName(c.OwnerAppID) + " — " + desc
 }
