@@ -1,0 +1,12 @@
+[Unit]
+Description=Global Shortcuts provider for niri
+Documentation=https://github.com/egoist/mygo
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/gogsp --background
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

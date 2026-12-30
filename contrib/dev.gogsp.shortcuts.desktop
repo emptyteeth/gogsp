@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Global Shortcuts
+Comment=Configure global shortcuts for niri
+Exec=gogsp
+Icon=preferences-desktop-keyboard
+Terminal=false
+Categories=Settings;Utility;
